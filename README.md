@@ -1,65 +1,117 @@
-# StockGuard — Inventory and Expiry Management Platform
+# StockGuard
 
-A full-stack inventory management system for businesses tracking products with expiration dates — built to demonstrate production-style backend architecture, concurrency safety, and full-stack integration.
+[![CI](https://github.com/bhautik7/StockGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/bhautik7/StockGuard/actions/workflows/ci.yml)
 
-## What it does
+StockGuard is a full-stack inventory system for products that expire. It tracks each batch, uses the earliest-expiring stock first, and prevents overselling when many users reserve at the same time.
 
-StockGuard solves real inventory problems: tracking individual product batches (not just totals), automatically allocating stock using FEFO (First Expired, First Out), preventing overselling under concurrent load, and providing real-time alerts for expiring or low stock.
+## Features
+
+- **Batch tracking:** receive, transfer, adjust and quarantine stock by batch and warehouse.
+- **FEFO allocation:** "first expired, first out" reservations across batches.
+- **Safe reservations:** optimistic concurrency and idempotency keys.
+- **Purchase orders:** draft, submit, approve, receive and cancel. A user cannot approve their own order.
+- **Role-based access:** five roles with JWT login and refresh tokens.
+- **Live alerts:** SignalR sends low-stock and expiry alerts to the UI.
+
+## How it works
+
+```mermaid
+flowchart LR
+    web[Angular UI] -->|REST + JWT| api[ASP.NET Core API]
+    api -->|SignalR alerts| web
+    api --> sql[(SQL Server)]
+    api --> redis[(Redis cache)]
+    worker[Background worker] --> sql
+    worker -->|alerts| api
+```
+
+The backend is a modular monolith that follows Clean Architecture. Architecture tests check the dependency direction in CI.
+
+| Project | Responsibility |
+| --- | --- |
+| `StockGuard.Domain` | Entities and business rules |
+| `StockGuard.Application` | Use cases, validation, FEFO service |
+| `StockGuard.Infrastructure` | EF Core, Identity, repositories |
+| `StockGuard.Api` | Controllers, authentication, SignalR hub |
+| `StockGuard.Worker` | Expiry checks and outbox publisher |
+| `StockGuard.Web` | Angular frontend |
 
 ## Tech stack
 
-**Backend:** ASP.NET Core 10 Web API, Entity Framework Core, SQL Server (Azure SQL Edge), ASP.NET Core Identity, JWT authentication, FluentValidation, Redis, SignalR
-**Frontend:** Angular 20+, standalone components, signals
-**Infrastructure:** Docker & Docker Compose, GitHub Actions CI, k6 load testing
-**Testing:** xUnit, Moq, NetArchTest, WebApplicationFactory
+| Part | Tools |
+| --- | --- |
+| Backend | ASP.NET Core 10, EF Core, FluentValidation, SignalR |
+| Data | SQL Server (Azure SQL Edge), Redis |
+| Frontend | Angular 22, TypeScript |
+| Quality | xUnit, Moq, NetArchTest, k6, GitHub Actions |
 
-## Architecture
+## Getting started
 
-Clean Architecture as a modular monolith:
-- `StockGuard.Domain` — entities, business rules, zero external dependencies
-- `StockGuard.Application` — use cases, interfaces, FEFO allocation service
-- `StockGuard.Infrastructure` — EF Core, Identity, repositories, Redis, SignalR client
-- `StockGuard.Api` — controllers, JWT auth, Swagger
-- `StockGuard.Worker` — background jobs (alerts, outbox publisher)
-- `StockGuard.Web` — Angular frontend
+You need Docker, the .NET 10 SDK and Node.js.
 
-Dependency direction is enforced automatically by architecture tests (`NetArchTest`) on every build.
-
-## Key engineering decisions
-
-- **Concurrency safety**: reservations use EF Core optimistic concurrency (`rowversion`) plus application-level checks. Proven with a k6 load test — 100 simultaneous requests against a 50-unit batch, verified against the real database afterward with zero overselling.
-- **FEFO allocation**: a dedicated, unit-tested service that allocates from the earliest-expiring batch first, with full edge-case coverage (insufficient stock, quarantined batches).
-- **Outbox pattern**: inventory events are written to the database in the same transaction as the business change, then published by a background worker — solving the classic "database saved but message failed" consistency problem.
-- **Segregation of duties**: a purchase order cannot be approved by the same user who created it — enforced in code, not just documentation.
-
-## Real numbers (see `docs/metrics.md` for full detail)
-
-- 25 API endpoints across 8 controllers
-- 5 roles with policy-based authorization
-- 11 automated tests (architecture, unit, integration)
-- Normal load test: p95 response time 9.3ms (424 requests, 10 concurrent users)
-- Concurrency test: 100 simultaneous reservation requests against a 50-unit batch — zero overselling, verified via direct database query
-
-## Running locally
+**1. Start the database and cache**
 
 ```bash
-docker compose up --build
+git clone https://github.com/bhautik7/StockGuard.git
+cd StockGuard
+docker compose up -d sql redis
 ```
 
-This starts SQL Server, Redis, the API (port 8080), and the background worker together. Migrations and role seeding run automatically on startup.
+**2. Start the API**
 
-API docs: `http://localhost:8080/swagger`
+```bash
+dotnet run --project src/StockGuard.Api --launch-profile http    # http://localhost:5270
+```
 
-## Running tests
+The API applies migrations and adds demo data at startup.
+
+**3. Start the frontend** in a second terminal
+
+```bash
+cd src/StockGuard.Web
+npm install
+npm start                                                         # http://localhost:4200
+```
+
+**4. Start the worker** in a third terminal, if you want expiry and low-stock alerts
+
+```bash
+dotnet run --project src/StockGuard.Worker
+```
+
+To run only the backend in containers, use `docker compose up --build`. The API is then at `http://localhost:8080`, and the frontend does not connect to that port by default.
+
+### Demo accounts
+
+These accounts are for local use only. The password for each one is `Passw0rd!`.
+
+| Email | Role |
+| --- | --- |
+| `admin@stockguard.dev` | Administrator |
+| `manager@stockguard.dev` | Inventory manager |
+| `staff@stockguard.dev` | Warehouse employee |
+
+## Design decisions
+
+- **Concurrency:** each batch has a `rowversion` column. If two requests change the same batch, the second save fails and stock is not oversold.
+- **Outbox pattern:** an inventory event is saved in the same transaction as the stock change. A worker publishes it later. The publisher currently writes to the log, and a message broker can replace it.
+- **Separation of duties:** the API rejects an approval from the user who created the order.
+
+## Load test results
+
+These results come from k6 on one local machine with Docker Compose.
+
+| Test | Load | Result |
+| --- | --- | --- |
+| Concurrent reservations | 100 users, one 50-unit batch | No overselling, checked in the database |
+| `GET /api/products` | 10 users, 424 requests | p95 of 9.3 ms, no failures |
+
+See [docs/metrics.md](docs/metrics.md) for the commands and limits.
+
+## Tests
 
 ```bash
 dotnet test
 ```
 
-## Running load tests
-
-```bash
-k6 run loadtests/smoke-test.js
-k6 run loadtests/normal-load-test.js
-k6 run loadtests/reserve-concurrency.js
-```
+The unit, integration and architecture tests also run in CI on each push and pull request to `main`.
